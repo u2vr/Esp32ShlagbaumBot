@@ -237,7 +237,7 @@ class Core : public Http {
         FB_ESP_YIELD();
         if (http.beginSend()) {
             if (sent) *sent = true;
-            packet.printTo(http);
+            packet.printTo(http, getRequestOptions());
             _last_send = millis();
             FB_ESP_YIELD();
             if (wait) {
@@ -277,10 +277,11 @@ class Core : public Http {
     Result _parseResponse(ghttp::Client::Response resp) {
         FB_ESP_YIELD();
         if (resp) {
-            if (resp.type() == F("application/json")) {
+            if (resp.type().startsWith(F("application/json"))) {
                 Result res(resp.body());
                 res.parseJson();
                 http.flush();
+                if (_connectionClose) http.stop();
                 if (_cbRaw) _cbRaw(res.getRaw());
                 FB_ESP_YIELD();
                 if (res && res.isObject()) _parseResult(res);
@@ -290,6 +291,7 @@ class Core : public Http {
             } else {
                 FB_LOG("unknown response");
                 http.flush();
+                if (_connectionClose) http.stop();
             }
         } else {
             FB_LOG("bad response");

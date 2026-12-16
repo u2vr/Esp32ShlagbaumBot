@@ -9,67 +9,64 @@
 
 namespace fb {
 
+struct RequestOptions {
+    const char* host = TELEGRAM_HOST;
+    const char* pathPrefix = "";
+    const char* authHeader = "";
+    bool connectionClose = false;
+};
+
 class Packet : public gson::string {
     enum class Type : uint8_t {
         Json,
         File,
         Raw,
+        FileGet,
     };
 
    public:
+    using RequestOptions = fb::RequestOptions;
+
     Packet() : gson::string(200) {}
 
 #ifndef FB_NO_FILE
     // отправка файла через multipart/form-data
-    Packet(const Multipart& multipart, const String& token) : gson::string(200) {
+    Packet(const Multipart& multipart, const String& token) : gson::string(200), _token(&token), _cmd(multipart.getCmd()) {
         this->multipart = &multipart;
-        _beginPost(multipart.getCmd(), token);
+        escapeDefault(false);
 
         if (multipart.isFile()) {
             _type = Type::File;
             s += '?';
         } else {
             _type = Type::Json;
-            _beginJson();
+            gson::string::beginObj();
         }
     }
 #endif
     // команда с JSON пакетом
-    Packet(const __FlashStringHelper* cmd, const String& token) : gson::string(200) {
+    Packet(const __FlashStringHelper* cmd, const String& token) : gson::string(200), _token(&token), _cmd(cmd) {
         _type = Type::Json;
-        _beginPost(cmd, token);
-        _beginJson();
+        escapeDefault(false);
+        gson::string::beginObj();
     }
 
     // команда с внешним JSON пакетом
-    Packet(const __FlashStringHelper* cmd, const String& token, const String& json) : gson::string(200) {
+    Packet(const __FlashStringHelper* cmd, const String& token, const String& json) : gson::string(200), _token(&token), _cmd(cmd) {
         _type = Type::Raw;
-        _beginPost(cmd, token);
-        _beginHeaders();
-
+        escapeDefault(false);
         if (json.length()) {
-            _jsonHeaders();
             bool noBrackets = (json.charAt(0) != '{');
-            s += json.length() + noBrackets * 2;
-            s += F("\r\n\r\n");
             if (noBrackets) s += '{';
             s += json;
             if (noBrackets) s += '}';
-        } else {
-            s += F("\r\n");
         }
     }
 
     // запрос на скачивание файла вида /file/bot.../<path>
-    Packet(const su::Text& path, const String& token) : gson::string(200) {
-        _type = Type::Raw;
-        s += F("GET /file/bot");  // TODO https proxy?
-        s += token;
-        s += '/';
-        path.addString(s);
-        s += F(
-            " HTTP/1.1\r\n"
-            "Host: " TELEGRAM_HOST "\r\n\r\n");
+    Packet(const su::Text& path, const String& token) : gson::string(200), _token(&token) {
+        _type = Type::FileGet;
+        path.addString(_filePath);
     }
 
     // query string
@@ -86,7 +83,7 @@ class Packet : public gson::string {
     }
 
     // print
-    void printTo(Print& p) {
+    void printTo(Print& p, const RequestOptions& opt = RequestOptions()) {
         switch (_type) {
 #ifndef FB_NO_FILE
             case Type::File: {
@@ -98,28 +95,20 @@ class Packet : public gson::string {
                 len += su::SL("Content-Disposition: form-data; name=\"") + formName.length() + su::SL("\"; filename=\"") + fileName.length() + su::SL("\"\r\n\r\n");
                 len += su::SL("\r\n--" FB_BOUNDARY "--");
 
-                s += F(
-                    " HTTP/1.1\r\n"
-                    "Host: " TELEGRAM_HOST
-                    "\r\n"
-                    "Content-Type: multipart/form-data; boundary=" FB_BOUNDARY
-                    "\r\n"
-                    "Content-Length: ");
-                s += len;
-                s += F(
-                    "\r\n\r\n"
-                    "--" FB_BOUNDARY
-                    "\r\n"
-                    "Content-Disposition: form-data; name=\"");
-                formName.addString(s);
-                s += F("\"; filename=\"");
-                fileName.addString(s);
-                s += F(
-                    "\"\r\n"
-                    "\r\n");
+                String head;
+                head.reserve(256 + s.length());
+                _appendPostTarget(head, opt);
+                head += s;
+                _appendCommonHeaders(head, opt);
+                head += F("Content-Type: multipart/form-data; boundary=" FB_BOUNDARY "\r\nContent-Length: ");
+                head += len;
+                head += F("\r\n\r\n--" FB_BOUNDARY "\r\nContent-Disposition: form-data; name=\"");
+                formName.addString(head);
+                head += F("\"; filename=\"");
+                fileName.addString(head);
+                head += F("\"\r\n\r\n");
 
-                // print
-                p.print(s);
+                p.print(head);
                 multipart->printTo(p);
                 p.print(F("\r\n--" FB_BOUNDARY "--"));
             } break;
@@ -128,20 +117,46 @@ class Packet : public gson::string {
             case Type::Json: {
                 gson::string::endObj();
                 gson::string::end();
-                uint16_t len = s.length() - _header_pos;
-                char* ptr = (char*)s.c_str() + _header_pos - 5;
-                do {
-                    uint8_t mod = len % 10;
-                    len /= 10;
-                    *ptr-- = mod + '0';
-                } while (len);
 
-                p.print(s);
+                String req;
+                req.reserve(192 + s.length());
+                _appendPostTarget(req, opt);
+                _appendCommonHeaders(req, opt);
+                _appendJsonHeaders(req, s.length());
+                req += s;
+
+                p.print(req);
             } break;
 
-            case Type::Raw:
-                p.print(s);
-                break;
+            case Type::Raw: {
+                String req;
+                req.reserve(192 + s.length());
+                _appendPostTarget(req, opt);
+                _appendCommonHeaders(req, opt);
+                if (s.length()) {
+                    _appendJsonHeaders(req, s.length());
+                    req += s;
+                } else {
+                    req += F("\r\n");
+                }
+
+                p.print(req);
+            } break;
+
+            case Type::FileGet: {
+                String req;
+                req.reserve(192 + _filePath.length());
+                req += F("GET ");
+                if (opt.pathPrefix && opt.pathPrefix[0]) req += opt.pathPrefix;
+                req += F("/file/bot");
+                if (_token) req += *_token;
+                req += '/';
+                req += _filePath;
+                _appendCommonHeaders(req, opt);
+                req += F("\r\n");
+
+                p.print(req);
+            } break;
 
             default:
                 break;
@@ -154,34 +169,38 @@ class Packet : public gson::string {
 
    private:
     Type _type = Type::Json;
-    uint16_t _header_pos = 0;
     bool _qs_first = 1;
+    const String* _token = nullptr;
+    const __FlashStringHelper* _cmd = nullptr;
+    String _filePath;
 
-    void _beginPost(const __FlashStringHelper* cmd, const String& token) {
-        escapeDefault(false);
-        s += F("POST https://" TELEGRAM_HOST "/bot");
-        s += token;
-        s += '/';
-        s += cmd;
+    void _appendPostTarget(String& out, const RequestOptions& opt) const {
+        out += F("POST ");
+        if (opt.pathPrefix && opt.pathPrefix[0]) out += opt.pathPrefix;
+        out += F("/bot");
+        if (_token) out += *_token;
+        out += '/';
+        if (_cmd) out += _cmd;
     }
-    void _beginHeaders() {
-        s += F(
-            " HTTP/1.1\r\n"
-            "Host: " TELEGRAM_HOST
-            "\r\n"
-            "Cache-Control: no-cache\r\n");
+
+    void _appendCommonHeaders(String& out, const RequestOptions& opt) const {
+        out += F(" HTTP/1.1\r\nHost: ");
+        out += (opt.host && opt.host[0]) ? opt.host : TELEGRAM_HOST;
+        out += F("\r\nCache-Control: no-cache\r\n");
+        if (opt.authHeader && opt.authHeader[0]) {
+            out += F("Authorization: ");
+            out += opt.authHeader;
+            out += F("\r\n");
+        }
+        if (opt.connectionClose) {
+            out += F("Connection: close\r\n");
+        }
     }
-    void _jsonHeaders() {
-        s += F(
-            "Content-Type: application/json\r\n"
-            "Content-Length: ");
-    }
-    void _beginJson() {
-        _beginHeaders();
-        _jsonHeaders();
-        s += F("     \r\n\r\n");
-        _header_pos = s.length();
-        gson::string::beginObj();
+
+    void _appendJsonHeaders(String& out, size_t contentLength) const {
+        out += F("Content-Type: application/json\r\nContent-Length: ");
+        out += contentLength;
+        out += F("\r\n\r\n");
     }
 };
 
